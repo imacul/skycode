@@ -1,5 +1,7 @@
 import { createCliRenderer, type ScrollBoxRenderable } from '@opentui/core';
 import { createRoot } from '@opentui/react';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Header } from './components/header';
 import { InputBar } from './components/input-bar';
@@ -168,6 +170,47 @@ function App() {
   const startupCommandHandled = useRef(false);
   const updateCheckHandled = useRef(false);
   const messagesScrollRef = useRef<ScrollBoxRenderable | null>(null);
+  // Temporary opt-in geometry probe. Records layout numbers only, never messages
+  // or provider tokens. Enable via SKYCODE_LAYOUT_DEBUG=1.
+  useEffect(() => {
+    if (process.env.SKYCODE_LAYOUT_DEBUG !== '1') return;
+    const file = join(process.cwd(), 'skycode-layout-debug.json');
+    const sample = () => {
+      const scroll = messagesScrollRef.current;
+      if (!scroll) return;
+      const view = scroll.viewport;
+      const content = scroll.content;
+      const children = (content as unknown as { children?: unknown }).children;
+      const parts = Array.isArray(children) ? children : [];
+      const geometry = (node: unknown) => {
+        if (!node || typeof node !== 'object') return null;
+        const n = node as Record<string, unknown>;
+        return { x: n.x, y: n.y, width: n.width, height: n.height, flexGrow: n.flexGrow, flexShrink: n.flexShrink };
+      };
+      try {
+        writeFileSync(file, JSON.stringify({
+          timestamp: new Date().toISOString(),
+          terminal: { columns: process.stdout.columns, rows: process.stdout.rows },
+          scroll: geometry(scroll),
+          viewport: geometry(view),
+          wrapper: geometry(scroll.wrapper),
+          verticalScrollbar: geometry(scroll.verticalScrollBar),
+          content: geometry(content),
+          scrollTop: scroll.scrollTop,
+          scrollHeight: scroll.scrollHeight,
+          expectedBottom: Math.max(0, scroll.scrollHeight - scroll.viewport.height),
+          remainingToBottom: Math.max(0, scroll.scrollHeight - scroll.viewport.height - scroll.scrollTop),
+          childrenCount: parts.length,
+          firstChild: geometry(parts[0]),
+          lastChild: geometry(parts[parts.length - 1]),
+          recentChildren: parts.slice(-4).map(geometry),
+        }, null, 2));
+      } catch { /* Diagnostics must never interfere with the UI. */ }
+    };
+    const timer = setInterval(sample, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
   const orchestratorRef = useRef<ReturnType<typeof createAgentOrchestrator> | null>(null);
   const activeAbortControllerRef = useRef<AbortController | null>(null);
   const approvalResolverRef = useRef<
@@ -193,7 +236,52 @@ function App() {
   } = useSettingsStore();
   const pendingOwnerEnableRef = useRef(false);
 
-  const visibleMessages = getVisibleConversationMessages(currentMessages);
+  // System-command output belongs to temporary notices, not permanent chat history.
+  const visibleMessages = getVisibleConversationMessages(currentMessages).filter(
+    (message) => message.role !== 'system'
+  );
+  const [systemNotice, setSystemNotice] = useState<{ id: string; content: string } | null>(null);
+  const [dismissedNoticeId, setDismissedNoticeId] = useState<string | null>(null);
+  const initialSystemMessageRef = useRef<string | null | undefined>(undefined);
+  const latestSystemMessage = [...currentMessages].reverse().find(message =>
+    message.role === 'system' && !message.metadata?.visibility
+  );
+  const latestSystemId = latestSystemMessage?.id || null;
+  const hasConversationContent = visibleMessages.some(message =>
+    message.role === 'user' || message.role === 'assistant'
+  );
+
+  useEffect(() => {
+    // Previously persisted notices should not pop back up when SkyCode starts.
+    if (initialSystemMessageRef.current === undefined) {
+      initialSystemMessageRef.current = latestSystemId;
+      return;
+    }
+    if (!latestSystemMessage || latestSystemId === initialSystemMessageRef.current) return;
+    initialSystemMessageRef.current = latestSystemId;
+    setDismissedNoticeId(null);
+    setSystemNotice({ id: latestSystemMessage.id, content: latestSystemMessage.content });
+  }, [latestSystemId]);
+
+  useEffect(() => {
+    if (!systemNotice) return;
+    const timer = setTimeout(() => setSystemNotice(current =>
+      current?.id === systemNotice.id ? null : current
+    ), 8000);
+    return () => clearTimeout(timer);
+  }, [systemNotice?.id]);
+
+  useEffect(() => {
+    if (!updateNotice) return;
+    const timer = setTimeout(() => setUpdateNotice(null), 8000);
+    return () => clearTimeout(timer);
+  }, [updateNotice]);
+
+  useEffect(() => {
+    if (!historyView) return;
+    const timer = setTimeout(() => setHistoryView(null), 12000);
+    return () => clearTimeout(timer);
+  }, [historyView]);
 
   useEffect(() => {
     activeChatScroll = messagesScrollRef.current;
@@ -216,7 +304,7 @@ function App() {
       if (!current) return;
 
       try {
-        current.scrollTo({ x: 0, y: current.scrollHeight });
+        current.scrollTo({ x: 0, y: Math.max(0, current.scrollHeight - current.viewport.height) });
       } catch {
         current.scrollTop = current.scrollHeight;
       }
@@ -1338,9 +1426,11 @@ Current provider: ${provider?.name || 'none'}
       overflow="hidden"
       gap={0}
     >
-      <box flexShrink={0} width="100%" alignItems="center">
-        <Header />
-      </box>
+      {!hasConversationContent && (
+        <box flexShrink={0} width="100%" alignItems="center">
+          <Header />
+        </box>
+      )}
             <box flexShrink={0} width="96%" paddingX={2} flexDirection="row" gap={2}>
         <text
           fg="cyan"
@@ -1461,8 +1551,20 @@ Current provider: ${provider?.name || 'none'}
       )}
 
       {updateNotice && !showWelcome && (
-        <box width="96%" paddingX={2}>
+        <box width="96%" paddingX={2} flexDirection="row" gap={2} flexShrink={0}>
           <text fg="cyan">{updateNotice}</text>
+          <text fg="gray" onMouseDown={() => setUpdateNotice(null)}>[x]</text>
+        </box>
+      )}
+      {systemNotice && dismissedNoticeId !== systemNotice.id && (
+        <box width="96%" paddingX={2} flexDirection="row" gap={2} flexShrink={0}>
+          <box flexGrow={1} flexShrink={1} minWidth={0}>
+            <text fg="yellow">{systemNotice.content}</text>
+          </box>
+          <text fg="gray" onMouseDown={() => {
+            setDismissedNoticeId(systemNotice.id);
+            setSystemNotice(null);
+          }}>[x]</text>
         </box>
       )}
 
@@ -1475,23 +1577,33 @@ Current provider: ${provider?.name || 'none'}
         </box>
       )}
 
-      {/* Messages display */}
+      {historyView && !showHistoryPanel && (
+        <box width="96%" paddingX={2} flexDirection="row" gap={2} flexShrink={0}>
+          <box flexGrow={1} flexShrink={1} minWidth={0}>
+            <text fg="yellow">{historyView}</text>
+          </box>
+          <text fg="gray" onMouseDown={() => setHistoryView(null)}>[x]</text>
+        </box>
+      )}
+
+      {/* The ScrollBox itself owns clipping and the remaining vertical space.
+          An extra overflow-hidden wrapper caused a second, misplaced clipping edge. */}
       <scrollbox
         ref={messagesScrollRef}
         width="96%"
         paddingX={2}
-        flexDirection="column"
         gap={1}
         flexGrow={1}
         flexShrink={1}
+        flexBasis={0}
         minHeight={1}
         overflow="hidden"
         stickyScroll={true}
         stickyStart="bottom"
       >
-        {/* Spacer consumes unused transcript height so short conversations sit
-            next to the input instead of being stranded at the top. */}
-        <box width="100%" flexGrow={1} flexShrink={1} minHeight={0} />
+        {/* Let ScrollBox measure its content's natural height.
+            A 100%-minimum flex-end content container creates trailing blank
+            scrollable space on long conversations. */}
 
         {visibleMessages.length > 0 ? (
           visibleMessages.map((msg) => (
@@ -1572,23 +1684,10 @@ Current provider: ${provider?.name || 'none'}
             <text attributes={{ blink: true }}>Thinking...</text>
           </box>
         )}
-        {historyView && (
-          <box
-            width="100%"
-            paddingY={1}
-            border={['top']}
-            borderColor="gray"
-            flexShrink={0}
-          >
-            <text fg="yellow" wordWrap="break-word" width="100%">
-              {historyView}
-            </text>
-          </box>
-        )}
       </scrollbox>
 
       {/* Input bar: keep it directly beneath the flexible chat viewport. */}
-      <box width="96%" paddingX={2} flexShrink={0} marginTop={0}>
+      <box width="96%" paddingX={2} flexShrink={0} marginTop={0} overflow="hidden">
         <InputBar 
           onSubmit={handleSubmit}
           disabled={!isInitialized || showWelcome}
@@ -1666,7 +1765,7 @@ renderer.keyInput.on('keypress', (key) => {
   }
 
   if (key.ctrl && key.name === 'end' && activeChatScroll) {
-    activeChatScroll.scrollTo(Number.MAX_SAFE_INTEGER);
+    activeChatScroll.scrollTo({ x: 0, y: Math.max(0, activeChatScroll.scrollHeight - activeChatScroll.viewport.height) });
     key.preventDefault();
     key.stopPropagation();
     return;
